@@ -3,6 +3,18 @@ resource "aws_ecs_cluster" "main" {
   name = "${local.name_prefix}-cluster"
 }
 
+resource "aws_ecs_cluster_capacity_providers" "main" {
+  cluster_name = aws_ecs_cluster.main.name
+
+  capacity_providers = ["FARGATE", "FARGATE_SPOT"]
+
+  default_capacity_provider_strategy {
+    base              = 0
+    weight            = 1
+    capacity_provider = "FARGATE"
+  }
+}
+
 # IAM Role for ECS Task Execution
 resource "aws_iam_role" "ecs_execution" {
   name = "${local.name_prefix}-ecs-exec-role"
@@ -200,7 +212,20 @@ resource "aws_ecs_service" "agent" {
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.agent.arn
   desired_count   = 1
-  launch_type     = "FARGATE"
+
+  capacity_provider_strategy {
+    capacity_provider = "FARGATE_SPOT"
+    base              = 0
+    weight            = 1
+  }
+
+  capacity_provider_strategy {
+    capacity_provider = "FARGATE"
+    base              = 0
+    weight            = 1
+  }
+
+  depends_on = [aws_ecs_cluster_capacity_providers.main]
 
   # The Hermes gateway does a lot of s6 init (skills sync, chromium check)
   # before it binds :9119 — without a grace period the ALB marks the task
