@@ -61,7 +61,12 @@ resource "aws_ecs_task_definition" "scanner" {
       { name = "SMTP_USER", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:SMTP_USER::" },
       { name = "SMTP_PASS", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:SMTP_PASS::" },
       { name = "SENDER_EMAIL", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:SENDER_EMAIL::" },
-      { name = "RECIPIENT_EMAILS", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:RECIPIENT_EMAILS::" }
+      { name = "RECIPIENT_EMAILS", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:RECIPIENT_EMAILS::" },
+      { name = "IMAP_SERVER", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_SERVER::" },
+      { name = "IMAP_PORT", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_PORT::" },
+      { name = "IMAP_USER", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_USER::" },
+      { name = "IMAP_PASS", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_PASS::" },
+      { name = "TENDER247_SUPPORT_EMAIL", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:TENDER247_SUPPORT_EMAIL::" }
     ]
     mountPoints = [{
       sourceVolume  = "seple_sessions"
@@ -124,7 +129,7 @@ resource "aws_iam_role_policy" "events_ecs_run_task" {
     Statement = [{
       Effect   = "Allow"
       Action   = "ecs:RunTask"
-      Resource = aws_ecs_task_definition.scanner.arn
+      Resource = "${aws_ecs_task_definition.scanner.arn_without_revision}:*"
       },
       {
         Effect = "Allow"

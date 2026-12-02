@@ -103,7 +103,8 @@ resource "aws_ecs_task_definition" "api" {
       { name = "SCAN_SOURCES", value = "TenderTiger,Tender247,GeM,WebSearch" }
     ]
     secrets = [
-      { name = "OPENAI_API_KEY", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:OPENAI_API_KEY::" }
+      { name = "OPENAI_API_KEY", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:OPENAI_API_KEY::" },
+      { name = "TENDER_INGEST_TOKEN", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:TENDER_INGEST_TOKEN::" }
     ]
     logConfiguration = {
       logDriver = "awslogs"
