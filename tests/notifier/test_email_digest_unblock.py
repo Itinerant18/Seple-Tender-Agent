@@ -1,6 +1,5 @@
-"""Tests for Office365 SMTP handshake, Tender247 unblock email, and 7-day cooldown."""
+"""Tests for Office365 SMTP handshake and confirming auto-unblock emails are disabled."""
 
-from email.message import EmailMessage
 from unittest.mock import AsyncMock
 
 import pytest
@@ -43,79 +42,40 @@ def test_smtp_connect_performs_ehlo_around_starttls(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unblock_request_emails_support_with_cc_when_configured(monkeypatch):
-    monkeypatch.setenv("SMTP_USER", "info@seple.in")
-    monkeypatch.setenv("SMTP_PASS", "app-secret")
-    monkeypatch.setenv("SENDER_EMAIL", "info@seple.in")
-    monkeypatch.setenv("RECIPIENT_EMAILS", "team@seple.in")
-    monkeypatch.setenv("TENDER247_SUPPORT_EMAIL", "support@tender247.example")
-    monkeypatch.setenv("TENDER247_EMAIL", "info@seple.in")
-
-    sent_msgs: list[EmailMessage] = []
-    sender = EmailDigestSender()
-    monkeypatch.setattr(sender, "_send_message_sync", sent_msgs.append)
-
-    ok = await sender.send_tender247_unblock_request(
-        error_detail="Cloudflare anti-bot challenge (403)",
-        egress_ip="52.76.118.147",
-    )
-
-    assert ok is True
-    assert len(sent_msgs) == 1
-    msg = sent_msgs[0]
-    assert msg["From"] == "info@seple.in"
-    assert msg["To"] == "support@tender247.example"
-    assert msg["Cc"] == "team@seple.in"
-    assert "52.76.118.147" in msg.get_content()
-    assert "info@seple.in" in msg.get_content()
-
-
-@pytest.mark.asyncio
-async def test_unblock_request_alerts_internal_team_if_support_email_unset(monkeypatch):
-    monkeypatch.setenv("SMTP_USER", "info@seple.in")
-    monkeypatch.setenv("SMTP_PASS", "app-secret")
-    monkeypatch.setenv("SENDER_EMAIL", "info@seple.in")
-    monkeypatch.setenv("RECIPIENT_EMAILS", "team@seple.in")
-    monkeypatch.delenv("TENDER247_SUPPORT_EMAIL", raising=False)
-
-    sent_msgs: list[EmailMessage] = []
-    sender = EmailDigestSender()
-    monkeypatch.setattr(sender, "_send_message_sync", sent_msgs.append)
-
-    ok = await sender.send_tender247_unblock_request(
-        error_detail="Cloudflare 403",
-        egress_ip="52.76.118.147",
-    )
-
-    assert ok is True
-    assert sent_msgs[0]["To"] == "team@seple.in"
-    assert "Action Needed" in sent_msgs[0]["Subject"]
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_unblock_notification_respects_7_day_cooldown(monkeypatch):
+async def test_tender247_failure_does_not_send_support_unblock_email(monkeypatch):
     pytest.importorskip("playwright")
     from scheduler import daily_scan
 
+    assert not hasattr(EmailDigestSender, "send_tender247_unblock_request")
+    assert not hasattr(daily_scan.ScannerOrchestrator, "_maybe_notify_tender247_block")
+
+    monkeypatch.setenv("SCAN_SOURCES", "Tender247")
+    monkeypatch.setenv("TENDER247_SUPPORT_EMAIL", "support@tender247.example")
+
+    class _BlockedT247:
+        async def scrape_tenders(self, keywords):
+            raise RuntimeError("Tender247 login failed: Cloudflare anti-bot challenge (403)")
+
+        async def close(self):
+            return None
+
     orch = daily_scan.ScannerOrchestrator.__new__(daily_scan.ScannerOrchestrator)
+    orch.keywords = ["cctv"]
+    orch.sources = {"tender247"}
     orch.email = AsyncMock()
-    orch.email.send_tender247_unblock_request = AsyncMock(return_value=True)
+    orch.slack = AsyncMock()
+    orch.teams = AsyncMock()
+    orch._web_gate_drops = 0
 
-    monkeypatch.setattr(
-        daily_scan.repository, "was_audit_action_logged_recently", AsyncMock(return_value=True)
-    )
-    record_mock = AsyncMock()
-    monkeypatch.setattr(daily_scan.repository, "record_audit_event", record_mock)
+    monkeypatch.setattr(daily_scan, "Tender247Connector", _BlockedT247)
+    monkeypatch.setattr(daily_scan.EmailParserConnector, "_imap_config", staticmethod(lambda: None))
+    monkeypatch.setattr(daily_scan.repository, "start_scrape_run", AsyncMock(return_value="run-1"))
+    complete_mock = AsyncMock()
+    monkeypatch.setattr(daily_scan.repository, "complete_scrape_run", complete_mock)
 
-    await orch._maybe_notify_tender247_block(RuntimeError("Cloudflare 403"))
-    orch.email.send_tender247_unblock_request.assert_not_awaited()
-    record_mock.assert_not_awaited()
+    relevant = await orch.run_daily_scan()
 
-    monkeypatch.setattr(
-        daily_scan.repository, "was_audit_action_logged_recently", AsyncMock(return_value=False)
-    )
-    monkeypatch.setattr(daily_scan, "_detect_egress_ip", AsyncMock(return_value="52.76.118.147"))
-
-    await orch._maybe_notify_tender247_block(RuntimeError("Cloudflare 403"))
-    orch.email.send_tender247_unblock_request.assert_awaited_once()
-    record_mock.assert_awaited_once()
+    assert relevant == []
+    complete_mock.assert_awaited_once()
+    orch.email.send_plain_email.assert_not_awaited()
+    orch.email.send_daily_digest.assert_not_awaited()

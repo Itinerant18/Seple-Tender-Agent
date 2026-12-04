@@ -69,8 +69,7 @@ resource "aws_ecs_task_definition" "scanner" {
       { name = "IMAP_SERVER", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_SERVER::" },
       { name = "IMAP_PORT", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_PORT::" },
       { name = "IMAP_USER", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_USER::" },
-      { name = "IMAP_PASS", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_PASS::" },
-      { name = "TENDER247_SUPPORT_EMAIL", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:TENDER247_SUPPORT_EMAIL::" }
+      { name = "IMAP_PASS", valueFrom = "${aws_secretsmanager_secret.tender_secrets.arn}:IMAP_PASS::" }
     ]
     mountPoints = [{
       sourceVolume  = "seple_sessions"
