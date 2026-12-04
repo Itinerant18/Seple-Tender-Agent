@@ -154,3 +154,99 @@ async def test_scrape_limits_keywords_when_unfiltered_feed_is_large(monkeypatch,
     assert len(tenders) == 60
     assert search_terms_seen == ["", "kw0", "kw1", "kw2", "kw3", "kw4"]
     assert all(2.0 <= d <= 4.0 for d in sleep_delays)
+
+
+@pytest.mark.asyncio
+async def test_detect_cloudflare_turnstile_dom_on_http_200(tmp_path):
+    page = _FakeCloudflarePage(title="Government Tenders India 2026", status=200)
+
+    async def _eval(script):
+        return "turnstile"
+
+    page.evaluate = _eval
+    conn = _make_connector(page, tmp_path)
+
+    blocked = await conn._detect_cloudflare_block(
+        "homepage login", response=SimpleNamespace(status=200)
+    )
+
+    assert blocked is True
+    assert "Cloudflare" in conn.login_failure
+    assert "turnstile" in conn.login_failure
+
+
+@pytest.mark.asyncio
+async def test_login_fails_fast_when_cloudflare_swaps_dom_after_domcontentloaded(tmp_path):
+    class _DelayedSwapPage:
+        def __init__(self):
+            self.url = "https://www.tender247.com/"
+            self._title = "Government Tenders India 2026"
+            self.role_queries = 0
+
+        async def goto(self, url, **kwargs):
+            return SimpleNamespace(status=200)
+
+        async def title(self):
+            return self._title
+
+        def get_by_role(self, role, name=None, exact=False):
+            self.role_queries += 1
+            page_ref = self
+
+            class _Btn:
+                @property
+                def first(self):
+                    return self
+
+                async def wait_for(self, **kwargs):
+                    # Simulate Cloudflare swapping the DOM during the first wait slice
+                    page_ref._title = "Just a moment..."
+                    raise TimeoutError("waiting for Log in")
+
+            return _Btn()
+
+    page = _DelayedSwapPage()
+    conn = _make_connector(page, tmp_path)
+
+    result = await conn.login()
+
+    assert result is False
+    assert page.role_queries == 1  # aborts on first failed probe without retrying Sign in / attempt 2
+    assert "Cloudflare" in conn.login_failure
+
+
+@pytest.mark.asyncio
+async def test_login_session_restore_catches_delayed_cloudflare_after_sleep(monkeypatch, tmp_path):
+    import connectors.tender247 as t247_mod
+
+    class _DelayedAuthPage:
+        def __init__(self):
+            self.url = "https://www.tender247.com/auth/tender"
+            self._title = "Tender247"
+            self.eval_scripts = []
+
+        async def goto(self, url, **kwargs):
+            return SimpleNamespace(status=200)
+
+        async def title(self):
+            return self._title
+
+        async def evaluate(self, script):
+            self.eval_scripts.append(script)
+            return ""
+
+    page = _DelayedAuthPage()
+
+    async def _swap_during_sleep(_delay):
+        page._title = "Just a moment..."
+
+    monkeypatch.setattr(t247_mod.asyncio, "sleep", _swap_during_sleep)
+    conn = _make_connector(page, tmp_path)
+    conn.session_file.write_text("{}", encoding="utf-8")
+
+    result = await conn.login()
+
+    assert result is False
+    assert "Cloudflare" in conn.login_failure
+    assert not any("localStorage.clear" in s for s in page.eval_scripts)
+

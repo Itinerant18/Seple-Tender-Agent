@@ -37,6 +37,9 @@ logger = logging.getLogger(__name__)
 # Login actions get a login-scoped timeout instead of the page default (30s):
 # the SPA hydrates late and a re-render around the click must not fail the run.
 _LOGIN_ACTION_TIMEOUT = 180_000  # ms
+# Probe in 15s slices so delayed Cloudflare Turnstile swaps fail fast instead of
+# burning multiple 180s waits on a challenge page.
+_LOGIN_PROBE_SLICE_MS = 15_000  # ms
 
 # Page load timeout — container egress can be slow, Cloudflare challenges add delay
 _PAGE_LOAD_TIMEOUT = 300_000  # ms
@@ -173,10 +176,37 @@ class Tender247Connector(BaseConnector):
             except Exception:
                 title = ""
         lower_title = title.strip().lower()
-        if "just a moment" in lower_title or "attention required" in lower_title or status == 403:
+        cf_marker = ""
+        if not ("just a moment" in lower_title or "attention required" in lower_title or status == 403):
+            eval_fn = getattr(self.page, "evaluate", None)
+            if callable(eval_fn):
+                try:
+                    cf_marker = (
+                        await eval_fn(
+                            """() => {
+                                if (document.querySelector('[name="cf-turnstile-response"], #challenge-stage, .cf-turnstile')) {
+                                    return 'turnstile';
+                                }
+                                const text = (document.body && document.body.innerText || '').toLowerCase();
+                                if (text.includes('performing security verification') || text.includes('verifies you are not a bot')) {
+                                    return 'security verification';
+                                }
+                                return '';
+                            }"""
+                        )
+                    ) or ""
+                except Exception:
+                    cf_marker = ""
+        if (
+            "just a moment" in lower_title
+            or "attention required" in lower_title
+            or status == 403
+            or cf_marker
+        ):
+            detail = f"marker={cf_marker!r}, " if cf_marker else ""
             self.login_failure = (
                 f"Cloudflare anti-bot challenge detected during {context} — "
-                f"IP may be blocked by tender247.com (status={status!r}, page title: {title!r})"
+                f"IP may be blocked by tender247.com ({detail}status={status!r}, page title: {title!r})"
             )
             logger.error("Tender247: %s", self.login_failure)
             return True
@@ -212,6 +242,34 @@ class Tender247Connector(BaseConnector):
             await asyncio.sleep(2)
         return False
 
+    async def _click_login_trigger(self) -> str:
+        """Click the homepage login button in bounded slices so Cloudflare swaps fail fast."""
+        loop = asyncio.get_running_loop()
+        for attempt in (1, 2):
+            deadline = loop.time() + (_LOGIN_ACTION_TIMEOUT / 1000)
+            last_err: Exception | None = None
+            while True:
+                remaining_ms = max(1, int((deadline - loop.time()) * 1000))
+                slice_ms = min(_LOGIN_PROBE_SLICE_MS, remaining_ms)
+                started = loop.time()
+                for label in ("Log in", "Sign in"):
+                    try:
+                        btn = self.page.get_by_role("button", name=label, exact=True).first
+                        await btn.wait_for(state="visible", timeout=slice_ms)
+                        await btn.click(timeout=slice_ms)
+                        return "clicked"
+                    except Exception as e:
+                        last_err = e
+                        if await self._detect_cloudflare_block("homepage login"):
+                            return "cloudflare"
+                waited_ms = (loop.time() - started) * 1000
+                # Continue slicing only when wait_for timed out naturally; immediate
+                # errors (detached DOM, test fakes) advance to the outer retry.
+                if loop.time() >= deadline or waited_ms < (slice_ms * 0.5):
+                    logger.warning("Tender247 login click attempt %d failed: %s", attempt, last_err)
+                    break
+        return "failed"
+
     async def login(self) -> bool:
         """Authenticate with Tender247, reusing the persisted session when possible."""
         if not self.wait_for_manual_login and (not self.email or not self.password):
@@ -230,6 +288,10 @@ class Tender247Connector(BaseConnector):
                 if await self._detect_cloudflare_block("session restore", response=resp):
                     return await self._wait_for_manual_session()
                 await asyncio.sleep(6)  # SPA hydration
+                # Re-check after hydration sleep: Cloudflare Turnstile often swaps
+                # the DOM in-place seconds after an initial HTTP 200 response.
+                if await self._detect_cloudflare_block("session restore"):
+                    return await self._wait_for_manual_session()
                 if "/auth/" in self.page.url:
                     # Verify the restored session has the feed query id.
                     # The persisted state is saved right after login redirect,
@@ -266,28 +328,12 @@ class Tender247Connector(BaseConnector):
             if await self._detect_cloudflare_block("homepage load", response=resp):
                 return await self._wait_for_manual_session()
 
-            # 3. Click "Log in" / "Sign in" button — retry twice to survive SPA re-render
-            login_clicked = False
-            for attempt in (1, 2):
-                try:
-                    # Try both "Log in" and "Sign in" text patterns
-                    login_button = self.page.get_by_role("button", name="Log in", exact=True).first
-                    await login_button.wait_for(state="visible", timeout=_LOGIN_ACTION_TIMEOUT)
-                    await login_button.click(timeout=_LOGIN_ACTION_TIMEOUT)
-                    login_clicked = True
-                    break
-                except Exception as e:
-                    logger.warning("Tender247 login click attempt %d failed: %s", attempt, e)
-                    # Try "Sign in" as fallback if "Log in" not found
-                    try:
-                        signin_button = self.page.get_by_role("button", name="Sign in", exact=True).first
-                        await signin_button.wait_for(state="visible", timeout=_LOGIN_ACTION_TIMEOUT)
-                        await signin_button.click(timeout=_LOGIN_ACTION_TIMEOUT)
-                        login_clicked = True
-                        break
-                    except Exception:
-                        continue
-            if not login_clicked:
+            # 3. Click "Log in" / "Sign in" button — probe in short slices so a
+            # delayed Cloudflare Turnstile swap fails fast instead of waiting 180s.
+            login_outcome = await self._click_login_trigger()
+            if login_outcome == "cloudflare":
+                return await self._wait_for_manual_session()
+            if login_outcome != "clicked":
                 self.login_failure = "login button click failed after retries"
                 logger.error("Tender247 login failed: %s", self.login_failure)
                 return await self._wait_for_manual_session()
