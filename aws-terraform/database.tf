@@ -19,8 +19,13 @@ resource "aws_db_instance" "main" {
   password               = var.db_password
   db_subnet_group_name   = aws_db_subnet_group.main.name
   vpc_security_group_ids = [aws_security_group.rds.id]
-  skip_final_snapshot    = true # For dev/staging, change to false for prod
-  publicly_accessible    = false
+  # Automated backups were off (retention 0). 7 days costs ~$0: backup storage is
+  # free up to the size of the DB. Applied in the maintenance window, not now,
+  # because enabling backups on a single-AZ instance briefly interrupts I/O.
+  backup_retention_period   = 7
+  skip_final_snapshot       = false
+  final_snapshot_identifier = "${local.name_prefix}-db-final"
+  publicly_accessible       = false
 
   tags = {
     Name = "${local.name_prefix}-db"

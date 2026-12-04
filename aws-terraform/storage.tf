@@ -61,3 +61,28 @@ resource "aws_efs_access_point" "seple_sessions" {
     Name = "${local.name_prefix}-ap-seple-sessions"
   }
 }
+
+# ECR: :latest is overwritten on every push, so old images pile up untagged.
+# Keep the 5 most recent untagged ones (rollback headroom), expire the rest.
+resource "aws_ecr_lifecycle_policy" "untagged" {
+  for_each = {
+    api     = aws_ecr_repository.api.name
+    agent   = aws_ecr_repository.agent.name
+    scanner = aws_ecr_repository.scanner.name
+    searxng = aws_ecr_repository.searxng.name
+  }
+
+  repository = each.value
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep last 5 untagged images"
+      selection = {
+        tagStatus   = "untagged"
+        countType   = "imageCountMoreThan"
+        countNumber = 5
+      }
+      action = { type = "expire" }
+    }]
+  })
+}

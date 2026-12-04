@@ -27,11 +27,15 @@ resource "aws_ecs_task_definition" "scanner" {
     name      = "tender-scanner"
     image     = "${aws_ecr_repository.scanner.repository_url}:latest"
     essential = true
-    # Run once instead of relying on internal scheduler
-    command = ["python", "-m", "scheduler.run_once"]
+    # Run once instead of relying on internal scheduler. Hard 3h cap: normal
+    # runs take 40-96 min, and two uncapped runs hung ~10 days each in Nov 2026
+    # (~$3.5/day apiece). `timeout` kills python and the task exits non-zero.
+    command = ["timeout", "10800", "python", "-m", "scheduler.run_once"]
     environment = [
       { name = "DATABASE_URL", value = "postgresql://postgres:${var.db_password}@${aws_db_instance.main.endpoint}/tenders" },
-      { name = "SCAN_SOURCES", value = "TenderTiger,Tender247,GeM,WebSearch" },
+      # Exclude GeM on AWS Singapore: bidplus.gem.gov.in refuses connections outside India;
+      # GeM is synced daily from an Indian Windows PC via scripts/sync_gem_local.py.
+      { name = "SCAN_SOURCES", value = "TenderTiger,Tender247,WebSearch" },
       # SearXNG runs as a sidecar in this task — reachable over localhost.
       { name = "SEARXNG_URL", value = "http://localhost:8080" }
     ]

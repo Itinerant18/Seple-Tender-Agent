@@ -10,6 +10,16 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+
+  # Enables per-project cost reporting once "Project" is activated as a
+  # cost-allocation tag in the Billing console.
+  default_tags {
+    tags = {
+      Project     = var.project_name
+      Environment = var.environment
+      ManagedBy   = "terraform"
+    }
+  }
 }
 
 variable "aws_region" {

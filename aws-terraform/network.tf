@@ -48,19 +48,119 @@ resource "aws_internet_gateway" "main" {
   }
 }
 
-# NAT Gateway (Single NAT for cost optimization, in production use one per AZ)
+# NAT is a t4g.nano instance (aws_instance.nat below), not a NAT Gateway (~$43/mo).
+# This EIP is the whitelisted egress IP (52.76.118.147) -- keep it.
 resource "aws_eip" "nat" {
   domain = "vpc"
 }
 
-resource "aws_nat_gateway" "main" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public[0].id
+# NAT instance (t4g.nano, AL2023 ARM64). Private subnets route 0.0.0.0/0 here.
+# Single point of failure by design; the alarm below auto-recovers it.
+data "aws_ssm_parameter" "al2023_arm64" {
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+resource "aws_security_group" "nat_instance" {
+  name        = "${local.name_prefix}-nat-instance-sg"
+  description = "Allow outbound NAT forwarding from VPC private subnets"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    description = "All traffic from VPC CIDR"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = [aws_vpc.main.cidr_block]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 
   tags = {
-    Name = "${local.name_prefix}-nat"
+    Name = "${local.name_prefix}-nat-instance-sg"
   }
-  depends_on = [aws_internet_gateway.main]
+}
+
+resource "aws_instance" "nat" {
+  ami                    = data.aws_ssm_parameter.al2023_arm64.value
+  instance_type          = "t4g.nano"
+  subnet_id              = aws_subnet.public[0].id
+  vpc_security_group_ids = [aws_security_group.nat_instance.id]
+  source_dest_check      = false
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 8
+  }
+
+  user_data_replace_on_change = true
+
+  user_data = <<-EOF
+    #!/bin/bash
+    set -euxo pipefail
+    # Create 512 MB swap so small packages/updates never OOM on t4g.nano (512 MB RAM)
+    if [ ! -f /swapfile ]; then
+      dd if=/dev/zero of=/swapfile bs=1M count=512
+      chmod 600 /swapfile
+      mkswap /swapfile
+      swapon /swapfile
+      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
+
+    echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-nat.conf
+    sysctl --system
+
+    IFACE=$(ip -o -4 route show to default | awk '{print $5; exit}')
+    IFACE="$${IFACE:-ens5}"
+
+    if command -v nft >/dev/null 2>&1; then
+      printf 'flush ruleset\ntable ip nat {\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n    oifname "%s" masquerade\n  }\n}\ntable inet filter {\n  chain forward {\n    type filter hook forward priority filter; policy accept;\n  }\n}\n' "$IFACE" > /etc/sysconfig/nftables.conf
+      nft -f /etc/sysconfig/nftables.conf
+      systemctl enable --now nftables || true
+    else
+      dnf install -y iptables-services
+      iptables -F
+      iptables -t nat -F
+      iptables -P FORWARD ACCEPT
+      iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+      iptables-save > /etc/sysconfig/iptables
+      systemctl enable --now iptables
+    fi
+  EOF
+
+  tags = {
+    Name = "${local.name_prefix}-nat-instance"
+  }
+}
+
+resource "aws_eip_association" "nat" {
+  instance_id   = aws_instance.nat.id
+  allocation_id = aws_eip.nat.id
+}
+
+resource "aws_cloudwatch_metric_alarm" "nat_recovery" {
+  alarm_name          = "${local.name_prefix}-nat-instance-recovery"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2
+  metric_name         = "StatusCheckFailed_System"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Maximum"
+  threshold           = 1
+  alarm_description   = "Auto-recover NAT instance if underlying hardware status check fails"
+  alarm_actions       = ["arn:aws:automate:${var.aws_region}:ec2:recover"]
+
+  dimensions = {
+    InstanceId = aws_instance.nat.id
+  }
 }
 
 # Route Tables
@@ -81,8 +181,8 @@ resource "aws_route_table" "private" {
   vpc_id = aws_vpc.main.id
 
   route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.main.id
+    cidr_block           = "0.0.0.0/0"
+    network_interface_id = aws_instance.nat.primary_network_interface_id
   }
 
   tags = {
