@@ -31,8 +31,15 @@ from playwright.async_api import async_playwright, Page, BrowserContext
 from database.models import RawTender, TenderDocument
 from config.tools import playwright_config, playwright_proxy_config, scraper_proxy_url
 from .base import BaseConnector
+from .block_guard import SourceBlockedError, clear, format_block_reason, is_blocked, record_block
 
 logger = logging.getLogger(__name__)
+
+# Block HTTP statuses that trip the circuit breaker immediately.
+_BLOCK_HTTP_STATUSES = frozenset({403, 429, 503})
+# Cap follow-up keyword calls when the 100-row unfiltered subscription feed is full.
+_FULL_FEED_PAGE_SIZE = 100
+_MAX_FALLBACK_KEYWORDS = 5
 
 # Login actions get a login-scoped timeout instead of the page default (30s):
 # the SPA hydrates late and a re-render around the click must not fail the run.
@@ -85,9 +92,31 @@ class Tender247Connector(BaseConnector):
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self.session_file = Path(playwright_config.session_dir) / "tender247_state.json"
+        self._block_state_file: Optional[Path] = None
         # Why the last login() failed, surfaced by scrape_tenders so the real
         # cause lands on the scrape run instead of a generic "check credentials".
         self.login_failure: Optional[str] = None
+        self.blocked_info: Optional[dict[str, Any]] = None
+        self._was_skipped_cooldown: bool = False
+
+    @property
+    def block_state_file(self) -> Path:
+        if self._block_state_file is not None:
+            return self._block_state_file
+        return self.session_file.parent / "block_guard.json"
+
+    @block_state_file.setter
+    def block_state_file(self, path: Path) -> None:
+        self._block_state_file = Path(path)
+
+    def _trip_block(self, reason: str) -> dict[str, Any]:
+        """Record a block cooldown immediately and populate login_failure."""
+        info = record_block(self.source_name, reason, self.block_state_file)
+        self.blocked_info = info
+        self._was_skipped_cooldown = False
+        self.login_failure = format_block_reason(info)
+        logger.error("Tender247 circuit breaker tripped: %s", self.login_failure)
+        return info
 
     @staticmethod
     def _proxy_server() -> Optional[str]:
@@ -200,7 +229,7 @@ class Tender247Connector(BaseConnector):
         if (
             "just a moment" in lower_title
             or "attention required" in lower_title
-            or status == 403
+            or status in _BLOCK_HTTP_STATUSES
             or cf_marker
         ):
             detail = f"marker={cf_marker!r}, " if cf_marker else ""
@@ -243,35 +272,42 @@ class Tender247Connector(BaseConnector):
         return False
 
     async def _click_login_trigger(self) -> str:
-        """Click the homepage login button in bounded slices so Cloudflare swaps fail fast."""
+        """Click the homepage login button in bounded slices, stopping immediately on blocks."""
         loop = asyncio.get_running_loop()
-        for attempt in (1, 2):
-            deadline = loop.time() + (_LOGIN_ACTION_TIMEOUT / 1000)
-            last_err: Exception | None = None
-            while True:
-                remaining_ms = max(1, int((deadline - loop.time()) * 1000))
-                slice_ms = min(_LOGIN_PROBE_SLICE_MS, remaining_ms)
-                started = loop.time()
-                for label in ("Log in", "Sign in"):
-                    try:
-                        btn = self.page.get_by_role("button", name=label, exact=True).first
-                        await btn.wait_for(state="visible", timeout=slice_ms)
-                        await btn.click(timeout=slice_ms)
-                        return "clicked"
-                    except Exception as e:
-                        last_err = e
-                        if await self._detect_cloudflare_block("homepage login"):
-                            return "cloudflare"
-                waited_ms = (loop.time() - started) * 1000
-                # Continue slicing only when wait_for timed out naturally; immediate
-                # errors (detached DOM, test fakes) advance to the outer retry.
-                if loop.time() >= deadline or waited_ms < (slice_ms * 0.5):
-                    logger.warning("Tender247 login click attempt %d failed: %s", attempt, last_err)
-                    break
-        return "failed"
+        deadline = loop.time() + (_LOGIN_ACTION_TIMEOUT / 1000)
+        last_err: Exception | None = None
+        while True:
+            remaining_ms = max(1, int((deadline - loop.time()) * 1000))
+            slice_ms = min(_LOGIN_PROBE_SLICE_MS, remaining_ms)
+            started = loop.time()
+            for label in ("Log in", "Sign in"):
+                try:
+                    btn = self.page.get_by_role("button", name=label, exact=True).first
+                    await btn.wait_for(state="visible", timeout=slice_ms)
+                    await btn.click(timeout=slice_ms)
+                    return "clicked"
+                except Exception as e:
+                    last_err = e
+                    if await self._detect_cloudflare_block("homepage login"):
+                        return "cloudflare"
+            waited_ms = (loop.time() - started) * 1000
+            if loop.time() >= deadline or waited_ms < (slice_ms * 0.5):
+                logger.warning("Tender247 login click failed (no retry): %s", last_err)
+                self._trip_block(f"login timeout: {type(last_err).__name__}: {last_err}")
+                return "blocked"
 
     async def login(self) -> bool:
         """Authenticate with Tender247, reusing the persisted session when possible."""
+        self.blocked_info = None
+        self._was_skipped_cooldown = False
+        if not self.wait_for_manual_login:
+            existing_block = is_blocked(self.source_name, self.block_state_file)
+            if existing_block:
+                self.blocked_info = existing_block
+                self._was_skipped_cooldown = True
+                self.login_failure = format_block_reason(existing_block)
+                logger.warning("Tender247 login skipped (cooldown active): %s", self.login_failure)
+                return False
         if not self.wait_for_manual_login and (not self.email or not self.password):
             logger.error("Tender247 credentials not found in environment")
             return False
@@ -280,17 +316,23 @@ class Tender247Connector(BaseConnector):
 
             # 1. Try persisted session
             if self.session_file.exists():
-                resp = await self.page.goto(
-                    f"{self.base_url}/auth/tender",
-                    wait_until="domcontentloaded",
-                    timeout=_PAGE_LOAD_TIMEOUT,
-                )
+                try:
+                    resp = await self.page.goto(
+                        f"{self.base_url}/auth/tender",
+                        wait_until="domcontentloaded",
+                        timeout=_PAGE_LOAD_TIMEOUT,
+                    )
+                except Exception as e:
+                    self._trip_block(f"session restore timeout: {type(e).__name__}: {e}")
+                    return await self._wait_for_manual_session()
                 if await self._detect_cloudflare_block("session restore", response=resp):
+                    self._trip_block(self.login_failure or "Cloudflare challenge during session restore")
                     return await self._wait_for_manual_session()
                 await asyncio.sleep(6)  # SPA hydration
                 # Re-check after hydration sleep: Cloudflare Turnstile often swaps
                 # the DOM in-place seconds after an initial HTTP 200 response.
                 if await self._detect_cloudflare_block("session restore"):
+                    self._trip_block(self.login_failure or "Cloudflare challenge during session restore")
                     return await self._wait_for_manual_session()
                 if "/auth/" in self.page.url:
                     # Verify the restored session has the feed query id.
@@ -305,37 +347,26 @@ class Tender247Connector(BaseConnector):
                     logger.info("Restored Tender247 session missing user_query_id — clearing and doing fresh login")
                     await self._clear_browser_state()
 
-            # 2. Fresh login via homepage modal — retry page load up to 2 times
-            load_error: Exception | None = None
-            resp = None
-            for load_attempt in (1, 2):
-                try:
-                    resp = await self.page.goto(
-                        self.base_url,
-                        wait_until="domcontentloaded",
-                        timeout=_PAGE_LOAD_TIMEOUT,
-                    )
-                    load_error = None
-                    break
-                except Exception as e:
-                    load_error = e
-                    logger.warning("Tender247 homepage load attempt %d failed: %s", load_attempt, e)
-                    await asyncio.sleep(5)
-            if load_error is not None:
-                self.login_failure = f"homepage load failed after retry: {type(load_error).__name__}: {load_error}"
-                logger.error("Tender247 login failed: %s", self.login_failure)
-                return False
+            # 2. Fresh login via homepage modal — stop immediately on block/timeout (no retries)
+            try:
+                resp = await self.page.goto(
+                    self.base_url,
+                    wait_until="domcontentloaded",
+                    timeout=_PAGE_LOAD_TIMEOUT,
+                )
+            except Exception as e:
+                self._trip_block(f"homepage load timeout: {type(e).__name__}: {e}")
+                return await self._wait_for_manual_session()
             if await self._detect_cloudflare_block("homepage load", response=resp):
+                self._trip_block(self.login_failure or "Cloudflare challenge on homepage load")
                 return await self._wait_for_manual_session()
 
-            # 3. Click "Log in" / "Sign in" button — probe in short slices so a
-            # delayed Cloudflare Turnstile swap fails fast instead of waiting 180s.
+            # 3. Click "Log in" / "Sign in" button — probe in short slices, abort immediately on block
             login_outcome = await self._click_login_trigger()
             if login_outcome == "cloudflare":
+                self._trip_block(self.login_failure or "Cloudflare challenge during homepage login")
                 return await self._wait_for_manual_session()
             if login_outcome != "clicked":
-                self.login_failure = "login button click failed after retries"
-                logger.error("Tender247 login failed: %s", self.login_failure)
                 return await self._wait_for_manual_session()
 
             # 4. Fill email and password, submit
@@ -354,18 +385,17 @@ class Tender247Connector(BaseConnector):
                 return await self._complete_login_session()
 
             if not redirected:
-                self.login_failure = "no redirect to /auth within 90s after SUBMIT"
+                self._trip_block("login timeout waiting for /auth redirect after SUBMIT")
             else:
                 self.login_failure = f"landed on {self.page.url} instead of /auth"
-            logger.error(
-                "Failed to login to Tender247 (%s). Credentials are only one "
-                "possible cause — check the login duration in this log before "
-                "assuming they are wrong.", self.login_failure
-            )
+                logger.error(
+                    "Failed to login to Tender247 (%s). Credentials are only one "
+                    "possible cause — check the login duration in this log before "
+                    "assuming they are wrong.", self.login_failure
+                )
             return await self._wait_for_manual_session()
         except Exception as e:
-            self.login_failure = f"{type(e).__name__}: {e}"
-            logger.error(f"Error during Tender247 login: {e}")
+            self._trip_block(f"login error: {type(e).__name__}: {e}")
             return False
 
     async def _wait_for_feed_ready(self, timeout_s: int = 30) -> None:
@@ -397,14 +427,22 @@ class Tender247Connector(BaseConnector):
         )
 
     async def scrape_tenders(self, keywords: List[str] = None, days_back: int = 1) -> List[RawTender]:
-        """Query the subscription feed via the JSON API — one call per keyword,
-        plus one unfiltered call so nothing in the daily feed is missed (PRD §6.5)."""
+        """Query the subscription feed once, falling back to capped keyword calls only if full (100 rows)."""
+        if not self.wait_for_manual_login:
+            existing_block = is_blocked(self.source_name, self.block_state_file)
+            if existing_block:
+                reason = format_block_reason(existing_block)
+                logger.warning("Skipping %s web scrape (%s)", self.source_name, reason)
+                raise SourceBlockedError(reason, block_info=existing_block, status="skipped_cooldown")
+
         if not self.is_logged_in and not await self.login():
-            # The precise login_failure lands on the scrape run so "Tender247:
-            # failed" on the dashboard is diagnosable without opening the
-            # scanner logs. The old message read as a credentials verdict —
-            # which cost a day of password/IP-whitelist chasing (19-08-2026) —
-            # and hid a SPA click-timeout outage (21-09-2026).
+            if self.blocked_info is not None:
+                status = "skipped_cooldown" if self._was_skipped_cooldown else "blocked"
+                raise SourceBlockedError(
+                    self.login_failure or format_block_reason(self.blocked_info),
+                    block_info=self.blocked_info,
+                    status=status,
+                )
             detail = f": {self.login_failure}" if self.login_failure else " — the connector log has the precise error"
             raise RuntimeError(f"Tender247 login failed{detail}")
 
@@ -413,27 +451,27 @@ class Tender247Connector(BaseConnector):
             await self.page.goto(f"{self.base_url}/auth/tender", wait_until="domcontentloaded")
             await asyncio.sleep(6)
 
-        # The feed API scopes by localStorage 'user_query_id'. A restored
-        # session already has it; a fresh login needs a few seconds for the
-        # SPA to write it. Without this wait the first search after a fresh
-        # login returns Success=true with zero rows.
         await self._wait_for_feed_ready()
 
         tenders: List[RawTender] = []
         seen = set()
         errors: List[str] = []
         keyword_list = list(keywords or [])
-        active_keywords = [""] + keyword_list
+        active_keywords = [""]
         idx = 0
         while idx < len(active_keywords):
             keyword = active_keywords[idx]
             idx += 1
             try:
                 res = await self.page.evaluate(
-                    _SEARCH_JS, {"searchText": keyword, "perPage": 100}
+                    _SEARCH_JS, {"searchText": keyword, "perPage": _FULL_FEED_PAGE_SIZE}
                 )
-                if res.get("status") != 200:
-                    err = f"Tender247 API error for '{keyword}': HTTP {res.get('status', 'unknown')}"
+                status_code = res.get("status")
+                if status_code in _BLOCK_HTTP_STATUSES:
+                    info = self._trip_block(f"Tender247 API HTTP {status_code} for '{keyword}'")
+                    raise SourceBlockedError(format_block_reason(info), block_info=info, status="blocked")
+                if status_code != 200:
+                    err = f"Tender247 API error for '{keyword}': HTTP {status_code or 'unknown'}"
                     errors.append(err)
                     logger.error(err)
                     continue
@@ -442,7 +480,8 @@ class Tender247Connector(BaseConnector):
                     errors.append(err)
                     logger.error(err)
                     continue
-                for it in res.get("data", []):
+                rows = res.get("data", [])
+                for it in rows:
                     tid = str(it.get("tender_id"))
                     if tid in seen:
                         continue
@@ -465,20 +504,25 @@ class Tender247Connector(BaseConnector):
                         search_term=keyword or "(daily feed)",
                         scraped_at=datetime.utcnow().isoformat(),
                     ))
-                if keyword == "" and len(tenders) >= 50 and len(keyword_list) > 5:
+                if keyword == "" and len(rows) >= _FULL_FEED_PAGE_SIZE and keyword_list:
                     logger.info(
-                        "Tender247: unfiltered feed returned %d tenders, limiting remaining keyword queries to 5",
-                        len(tenders),
+                        "Tender247: unfiltered feed returned %d rows (full page), querying %d fallback keywords",
+                        len(rows),
+                        min(len(keyword_list), _MAX_FALLBACK_KEYWORDS),
                     )
-                    active_keywords = [""] + keyword_list[:5]
+                    active_keywords.extend(keyword_list[:_MAX_FALLBACK_KEYWORDS])
                 if idx < len(active_keywords):
                     await asyncio.sleep(random.uniform(2.0, 4.0))  # paced jittered delay to reduce WAF fingerprinting
+            except SourceBlockedError:
+                raise
             except Exception as e:
                 err = f"Tender247 search '{keyword}' failed: {e}"
                 errors.append(err)
                 logger.error(err)
         if errors:
             logger.info("Tender247 scan completed with %d errors: %s", len(errors), "; ".join(errors[:3]))
+        else:
+            clear(self.source_name, self.block_state_file)
         logger.info(f"Scraped {len(tenders)} unique tenders from Tender247")
         return tenders
 

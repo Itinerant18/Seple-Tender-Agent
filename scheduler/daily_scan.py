@@ -7,7 +7,9 @@ import os
 import asyncio
 import logging
 from datetime import datetime
+from pathlib import Path
 
+from config.tools import playwright_config
 from database import repository
 from database.models import Tender, TenderStatus, FitLabel, Notification, NotificationType
 from connectors import (
@@ -17,6 +19,7 @@ from connectors import (
     TenderTigerConnector,
     WebDiscoveryConnector,
 )
+from connectors.block_guard import SourceBlockedError, format_block_reason, is_blocked
 from connectors.scrape_chain import scrape_page
 from processor import FieldExtractor, TenderClassifier, Deduplicator, EligibilityChecker
 from config.keywords import SEARCH_KEYWORDS
@@ -28,6 +31,19 @@ from notifier.alert_rules import AlertRulesEngine
 logger = logging.getLogger(__name__)
 
 KNOWN_SOURCES = ("TenderTiger", "Tender247", "GeM", "WebSearch")
+_TENDER247_MODES = frozenset({"auto", "email_only", "web_only"})
+
+
+def _tender247_mode() -> str:
+    mode = (os.getenv("TENDER247_MODE") or "auto").strip().lower()
+    if mode not in _TENDER247_MODES:
+        logger.warning("Invalid TENDER247_MODE=%r; defaulting to 'auto'", mode)
+        return "auto"
+    return mode
+
+
+def _tender247_block_state_path() -> Path:
+    return Path(playwright_config.session_dir) / "block_guard.json"
 
 class ScannerOrchestrator:
     
@@ -71,6 +87,65 @@ class ScannerOrchestrator:
         logger.info("Skipping %s (not in SCAN_SOURCES)", source)
         return False
 
+    async def _scan_tender247(self, run_id) -> list:
+        """Run Tender247 email-first, falling back to cooldown-guarded web scrape."""
+        mode = _tender247_mode()
+        if mode in ("auto", "email_only"):
+            if EmailParserConnector._imap_config() is not None:
+                try:
+                    email_found = await EmailParserConnector(source_name="Tender247").scrape_tenders()
+                except Exception as email_err:
+                    logger.warning("Tender247 IMAP email read failed: %s", email_err)
+                    email_found = []
+                if email_found:
+                    logger.info("Tender247: recovered %d tenders via IMAP email alerts", len(email_found))
+                    await repository.complete_scrape_run(
+                        run_id, tenders_found=len(email_found), status="completed",
+                    )
+                    return email_found
+            if mode == "email_only":
+                logger.info("Tender247: TENDER247_MODE=email_only and no alerts found; skipping web scrape")
+                await repository.complete_scrape_run(
+                    run_id, tenders_found=0, status="success_no_results",
+                )
+                return []
+
+        blocked = is_blocked("Tender247", _tender247_block_state_path())
+        if blocked:
+            reason = format_block_reason(blocked)
+            logger.warning("Skipping Tender247 web scrape (%s)", reason)
+            await repository.complete_scrape_run(
+                run_id, tenders_found=0, status="skipped_cooldown", error=reason,
+            )
+            return []
+
+        connector = Tender247Connector()
+        try:
+            found = await connector.scrape_tenders(self.keywords)
+            if len(found) == 0:
+                logger.info("Tender247 scrape completed: successful but found 0 tenders")
+                await repository.complete_scrape_run(
+                    run_id, tenders_found=0, status="success_no_results",
+                )
+            else:
+                logger.info("Tender247 scrape completed: found %d tenders", len(found))
+                await repository.complete_scrape_run(
+                    run_id, tenders_found=len(found), status="completed",
+                )
+            return found
+        except SourceBlockedError as block_err:
+            logger.warning("Tender247 %s: %s", block_err.status, block_err)
+            await repository.complete_scrape_run(
+                run_id, tenders_found=0, status=block_err.status, error=str(block_err),
+            )
+            return []
+        except Exception as e:
+            logger.error("Tender247 scan failed: %s", e)
+            await repository.complete_scrape_run(run_id, error=str(e))
+            return []
+        finally:
+            await connector.close()
+
     async def run_daily_scan(self):
         """Run the full daily scan pipeline. Returns relevant (digest-worthy) tenders."""
         logger.info("Starting Daily Tender Scan Pipeline")
@@ -93,6 +168,9 @@ class ScannerOrchestrator:
             if not self._enabled(name):
                 continue
             run_id = await repository.start_scrape_run(name, self.keywords)
+            if name == "Tender247":
+                raw_tenders.extend(await self._scan_tender247(run_id))
+                continue
             connector = factory()
             try:
                 found = await connector.scrape_tenders(self.keywords)
@@ -108,22 +186,6 @@ class ScannerOrchestrator:
                         run_id, tenders_found=len(found), status="completed",
                     )
             except Exception as e:
-                if name == "Tender247" and EmailParserConnector._imap_config() is not None:
-                    try:
-                        email_found = await EmailParserConnector(source_name="Tender247").scrape_tenders()
-                        if email_found:
-                            logger.warning(
-                                "Tender247 web scrape failed (%s); recovered %d tenders via IMAP email fallback",
-                                e,
-                                len(email_found),
-                            )
-                            raw_tenders.extend(email_found)
-                            await repository.complete_scrape_run(
-                                run_id, tenders_found=len(email_found), status="completed",
-                            )
-                            continue
-                    except Exception as email_err:
-                        logger.warning("Tender247 email fallback failed: %s", email_err)
                 logger.error("%s scan failed: %s", name, e)
                 await repository.complete_scrape_run(run_id, error=str(e))
             finally:

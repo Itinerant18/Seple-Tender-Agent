@@ -138,7 +138,7 @@ async def test_scrape_limits_keywords_when_unfiltered_feed_is_large(monkeypatch,
                     "requirement_workbrief": f"CCTV Tender {i}",
                     "tender_number": f"T-{i}",
                 }
-                for i in range(60)
+                for i in range(100)
             ]
         else:
             data = []
@@ -151,7 +151,7 @@ async def test_scrape_limits_keywords_when_unfiltered_feed_is_large(monkeypatch,
     keywords = [f"kw{i}" for i in range(12)]
     tenders = await conn.scrape_tenders(keywords=keywords)
 
-    assert len(tenders) == 60
+    assert len(tenders) == 100
     assert search_terms_seen == ["", "kw0", "kw1", "kw2", "kw3", "kw4"]
     assert all(2.0 <= d <= 4.0 for d in sleep_delays)
 
