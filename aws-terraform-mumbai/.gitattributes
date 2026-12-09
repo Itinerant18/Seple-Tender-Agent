@@ -1,0 +1,2 @@
+# Box files are uploaded to Linux as-is; CRLF would break bash/compose there.
+* text eol=lf

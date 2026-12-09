@@ -1,0 +1,9 @@
+# Local state (contains resource IDs; secrets are kept out of it by design) — never commit
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform.lock.hcl
+mum.tfplan
+plan.log
+apply.log

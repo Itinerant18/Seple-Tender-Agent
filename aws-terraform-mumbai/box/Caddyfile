@@ -1,0 +1,12 @@
+# Automatic HTTPS (Let's Encrypt) for every listed host. Hosts come from
+# box.env (API_HOSTS / AGENT_HOSTS, comma-separated).
+
+{$API_HOSTS} {
+	encode gzip
+	reverse_proxy tender-api:8000
+}
+
+{$AGENT_HOSTS} {
+	encode gzip
+	reverse_proxy hermes:9119
+}
