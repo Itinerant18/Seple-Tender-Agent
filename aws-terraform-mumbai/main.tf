@@ -49,9 +49,9 @@ variable "box_instance_type" {
   default = "t3a.medium" # 2 vCPU / 4 GB, x86 to match the existing images
 }
 
-# Hostnames Caddy serves. Start with temporary test names; add the real
-# api./agent.seple.in only at cutover (Caddy can't get a cert until DNS points
-# at the box).
+# Hostnames Caddy serves (comma-separated). api-new is a temporary test name;
+# api.seple.in is added at cutover (Caddy can't get a cert until DNS points at
+# the box). The agent dashboard's permanent name is tender.seple.in.
 variable "api_hosts" {
   type    = string
   default = "api-new.seple.in"
@@ -59,7 +59,7 @@ variable "api_hosts" {
 
 variable "agent_hosts" {
   type    = string
-  default = "agent-new.seple.in"
+  default = "tender.seple.in"
 }
 
 # Kept DISABLED until cutover: exactly one scanner (Singapore or Mumbai) may be
