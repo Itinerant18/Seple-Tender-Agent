@@ -177,9 +177,12 @@ def test_filter_composes_with_other_conditions_and_keeps_placeholders_aligned(ca
 def test_sync_expired_tenders_closes_only_untriaged_rows(synced):
     counts = asyncio.run(repository.sync_expired_tenders())
 
-    assert counts == {"closed_past_deadline": 7, "closed_stale": 7}
-    assert len(synced["queries"]) == 2
-    for query in synced["queries"]:
+    assert counts == {"closed_past_deadline": 7, "closed_stale": 7, "deleted_closed": 7}
+    assert len(synced["queries"]) == 4
+    # closed rows are then deleted, notifications first (no FK cascade)
+    assert "DELETE FROM notifications" in synced["queries"][2]
+    assert synced["queries"][3] == "DELETE FROM tenders WHERE status = 'closed'"
+    for query in synced["queries"][:2]:
         # human triage decisions are permanent; only 'new' rows are eligible
         assert "status = 'new'" in query
         assert "SET status = 'closed'" in query

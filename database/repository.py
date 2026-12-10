@@ -390,7 +390,7 @@ async def update_status(tender_id: UUID, status: TenderStatus, performed_by: str
 
 
 async def sync_expired_tenders() -> dict:
-    """Auto-close tenders the pipeline has already left behind.
+    """Auto-close, then delete, tenders the pipeline has already left behind.
 
     Two classes land here: rows whose stated deadline has passed, and rows
     that state no deadline and are older than STALE_DAYS (web discovery used
@@ -417,11 +417,22 @@ async def sync_expired_tenders() -> dict:
                     < {_STALE_CUTOFF_SQL}
             """
         ))
+        # Closed tenders are not kept: the board, stats and alerts only ever
+        # want live procurements (owner decision, 2026-12-10). Analyses,
+        # milestones and documents cascade; notifications have no cascade.
+        await conn.execute(
+            "DELETE FROM notifications WHERE tender_id IN "
+            "(SELECT id FROM tenders WHERE status = 'closed')"
+        )
+        deleted = _rows_affected(await conn.execute(
+            "DELETE FROM tenders WHERE status = 'closed'"
+        ))
     counts = {
         "closed_past_deadline": int(past_deadline),
         "closed_stale": int(stale),
+        "deleted_closed": int(deleted),
     }
-    if counts["closed_past_deadline"] or counts["closed_stale"]:
+    if any(counts.values()):
         logger.info("sync_expired_tenders: %s", counts)
     return counts
 

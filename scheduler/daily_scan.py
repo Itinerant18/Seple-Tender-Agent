@@ -286,6 +286,12 @@ class ScannerOrchestrator:
             logger.debug(f"Skipping duplicate tender: {raw.title}")
             return None
 
+        # Closed tenders are never stored (sync_expired_tenders deletes them),
+        # so a stated past deadline is dropped here before it costs an LLM call.
+        if deadline is not None and AlertRulesEngine._is_expired(deadline):
+            logger.info("Dropping expired tender (deadline %s): %s", deadline, raw.title)
+            return None
+
         # Proxy publication date from archive-style URLs (.../230220241747/…).
         # Without it, an old upload that states no dates looks fresh forever.
         publication_date = FieldExtractor.parse_date(raw.publication_date)
