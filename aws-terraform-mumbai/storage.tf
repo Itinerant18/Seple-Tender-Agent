@@ -59,8 +59,8 @@ resource "aws_s3_object" "box_env" {
     OPS_BUCKET=${aws_s3_bucket.ops.id}
     BOX_PRIVATE_IP=${local.box_ip}
     VPC_CIDR=${local.vpc}
-    API_HOSTS=${var.api_hosts}
-    AGENT_HOSTS=${var.agent_hosts}
+    API_HOSTS="${var.api_hosts}"
+    AGENT_HOSTS="${var.agent_hosts}"
   EOF
 }
 

@@ -54,19 +54,19 @@ variable "box_instance_type" {
 # the box). The agent dashboard's permanent name is tender.seple.in.
 variable "api_hosts" {
   type    = string
-  default = "api-new.seple.in"
+  default = "api.seple.in, api-new.seple.in"
 }
 
 variable "agent_hosts" {
   type    = string
-  default = "tender.seple.in"
+  default = "tender.seple.in, agent.seple.in"
 }
 
 # Kept DISABLED until cutover: exactly one scanner (Singapore or Mumbai) may be
 # live, or every alert goes out twice.
 variable "scanner_schedule_enabled" {
   type    = bool
-  default = false
+  default = true
 }
 
 # GeM excluded until it is tested from the Mumbai IP.

@@ -1,5 +1,13 @@
-# Automatic HTTPS (Let's Encrypt) for every listed host. Hosts come from
-# box.env (API_HOSTS / AGENT_HOSTS, comma-separated).
+# Automatic HTTPS for every listed host. Hosts come from box.env
+# (API_HOSTS / AGENT_HOSTS, comma-separated).
+#
+# ZeroSSL first: on 2026-12-10 Let's Encrypt kept answering NXDOMAIN for
+# seple.in names that resolved everywhere else. Let's Encrypt stays as fallback.
+{
+	email rnd@seple.in
+	cert_issuer acme https://acme.zerossl.com/v2/DV90
+	cert_issuer acme
+}
 
 {$API_HOSTS} {
 	encode gzip
