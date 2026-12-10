@@ -50,7 +50,7 @@ class TeamsAlerter:
                             },
                             {
                                 "type": "TextBlock",
-                                "text": f"[{tender.title}]({tender.source_url or 'https://agent.seple.in'})",
+                                "text": f"[{tender.title}]({tender.source_url or 'https://tender.seple.in'})",
                                 "wrap": True,
                                 "color": "Accent",
                                 "weight": "Bolder"

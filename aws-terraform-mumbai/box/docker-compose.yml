@@ -1,0 +1,67 @@
+# SEPLE box stack. Run via deploy.sh (it passes --env-file box.env).
+# Memory limits keep one runaway (e.g. Chromium in /api/scan/trigger) from
+# OOM-killing Postgres. Each service gets only the env its Singapore task had.
+name: seple
+
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  db:
+    <<: *common
+    image: postgres:16-alpine
+    env_file: env/db.env
+    volumes:
+      - /data/postgres:/var/lib/postgresql/data
+    # Private IP only: the scanner (Fargate, same VPC) connects here. The
+    # security group admits VPC traffic only; nothing public.
+    ports:
+      - "${BOX_PRIVATE_IP}:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tenders"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: 768m
+
+  tender-api:
+    <<: *common
+    image: ${ECR}/seple-tender-prod-api:${IMAGE_TAG:-latest}
+    env_file: env/api.env
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: 1g
+
+  # Service name must stay "tender-api": the agent's MCP registration in
+  # /opt/data/config.yaml calls http://tender-api:8000.
+  hermes:
+    <<: *common
+    image: ${ECR}/seple-tender-prod-agent:${IMAGE_TAG:-latest}
+    command: gateway run
+    env_file: env/hermes.env
+    volumes:
+      - /data/hermes:/opt/data
+    depends_on:
+      - tender-api
+    mem_limit: 1536m
+
+  caddy:
+    <<: *common
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_HOSTS: ${API_HOSTS}
+      AGENT_HOSTS: ${AGENT_HOSTS}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /data/caddy:/data
+    depends_on:
+      - tender-api
+      - hermes
+    mem_limit: 128m
